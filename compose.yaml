@@ -1,0 +1,22 @@
+services:
+  scraper:
+    build:
+      context: .
+    container_name: clevertronic-scrapper
+    init: true
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      STATE_FILE: /app/data/state.json
+      PROFILE_DIR: /app/data/profile
+    command: ["--headless", "--watch=${WATCH_INTERVAL:-60}"]
+    security_opt:
+      - seccomp:./seccomp_profile.json
+      - no-new-privileges:true
+    shm_size: "1gb"
+    volumes:
+      - scraper-data:/app/data
+
+volumes:
+  scraper-data:

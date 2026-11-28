@@ -1,10 +1,12 @@
 {
   "name": "clevertronic",
   "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
+  "description": "Clevertronic availability monitor with Telegram notifications",
+  "main": "clevertronic-tg.mjs",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "start": "node clevertronic-tg.mjs",
+    "watch": "node clevertronic-tg.mjs --cdp --watch=60",
+    "chatid": "node clevertronic-tg.mjs --chatid"
   },
   "keywords": [],
   "author": "",
@@ -15,3 +17,4 @@
     "playwright": "^1.65.1"
   }
 }
+

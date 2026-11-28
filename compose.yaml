@@ -10,11 +10,14 @@ services:
     environment:
       STATE_FILE: /app/data/state.json
       PROFILE_DIR: /app/data/profile
-    command: ["--headless", "--watch=${WATCH_INTERVAL:-60}"]
+      VNC_PASSWORD: ${VNC_PASSWORD:-}
+    command: ["--watch=${WATCH_INTERVAL:-60}"]
     security_opt:
       - seccomp:./seccomp_profile.json
       - no-new-privileges:true
     shm_size: "1gb"
+    ports:
+      - "127.0.0.1:6080:6080"
     volumes:
       - scraper-data:/app/data
 

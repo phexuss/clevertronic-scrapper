@@ -206,6 +206,9 @@ function saveState(state) {
   }
 }
 
+let manualChallengeMode = false;
+let cloudflareNoticeSent = false;
+
 async function launchBrowser() {
   if (config.cdp) {
     let browser;
@@ -243,7 +246,9 @@ async function launchBrowser() {
     }
   }
   await context.route("**/*", (route) => {
-    if (["image", "font", "media"].includes(route.request().resourceType())) return route.abort();
+    if (!manualChallengeMode && ["image", "font", "media"].includes(route.request().resourceType())) {
+      return route.abort();
+    }
     return route.continue();
   });
   return { browser: null, context, ownsContext: true };
@@ -254,6 +259,7 @@ let context;
 let page;
 let ownsContext = false;
 let pageWasCreated = false;
+let shuttingDown = false;
 
 async function ensurePage() {
   if (!page || page.isClosed()) {
@@ -277,6 +283,9 @@ async function fetchColors() {
   const currentPage = await ensurePage();
   return currentPage.evaluate(async ({ start, conditionId }) => {
     const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const isCloudflareChallenge = (html, response) =>
+      response?.headers.get("cf-mitigated")?.toLowerCase() === "challenge" ||
+      /cf-chl-|__cf_chl_|challenge-platform|cf-turnstile|just a moment|verify you are human|checking your browser/i.test(html || "");
     async function request(url) {
       let lastError;
       for (let attempt = 1; attempt <= 3; attempt++) {
@@ -289,18 +298,35 @@ async function fetchColors() {
           } finally {
             clearTimeout(timer);
           }
-          if (!response.ok) throw new Error("HTTP " + response.status);
+          if (!response.ok) {
+            const html = response.status === 403 ? await response.clone().text().catch(() => "") : "";
+            if (isCloudflareChallenge(html, response)) {
+              throw new Error("CLOUDFLARE_CHALLENGE:" + response.url);
+            }
+            const error = new Error("HTTP " + response.status);
+            error.status = response.status;
+            throw error;
+          }
           return response;
         } catch (error) {
           lastError = error;
+          if (error.status === 403 || /CLOUDFLARE_CHALLENGE/.test(error.message)) break;
           if (attempt < 3) await wait(500 * attempt);
         }
       }
-      throw new Error("Не удалось загрузить страницу товара: " + (lastError?.message || "ошибка запроса"));
+      const forbidden = lastError?.status === 403
+        ? " (доступ запрещён; повторы в этом цикле прекращены)"
+        : "";
+      throw new Error(
+        "Не удалось загрузить страницу товара: " + (lastError?.message || "ошибка запроса") + forbidden
+      );
     }
 
     const response = await request(start);
     const html = await response.text();
+    if (isCloudflareChallenge(html, response)) {
+      throw new Error("CLOUDFLARE_CHALLENGE:" + response.url);
+    }
     const document = new DOMParser().parseFromString(html, "text/html");
     const options = [...document.querySelectorAll(
       'button.configurator__option[data-filter-id="pe_17"]'
@@ -324,10 +350,99 @@ async function fetchColors() {
   }, { start: START, conditionId: CONDITION_ID });
 }
 
+function cloudflareChallengeUrl(error) {
+  const message = String(error?.message || error);
+  const match = message.match(/CLOUDFLARE_CHALLENGE:(https:\/\/[^\s]+)/i);
+  if (!match) return null;
+  try {
+    const url = new URL(match[1]);
+    if (url.protocol === "https:" && ["www.clevertronic.de", "clevertronic.de"].includes(url.hostname)) {
+      return url.href;
+    }
+  } catch {
+    // Use the standard product page if the response URL cannot be parsed.
+  }
+  return "https://www.clevertronic.de/";
+}
+
+async function cloudflareChallengeVisible(candidatePage) {
+  return candidatePage.evaluate(() => {
+    const text = (document.title || "") + "\n" + (document.body?.innerText || "");
+    return /cf-chl-|__cf_chl_|challenge-platform|cf-turnstile|just a moment|verify you are human|checking your browser/i.test(text) ||
+      Boolean(document.querySelector("#challenge-form, #cf-challenge-running, #challenge-stage, .cf-turnstile"));
+  });
+}
+
+async function waitForManualCloudflare(challengeUrl) {
+  if (config.headless) {
+    console.error("Проверка Cloudflare требует видимого браузера; запущен headless-режим.");
+    return false;
+  }
+
+  manualChallengeMode = true;
+  let currentPage;
+  try {
+    currentPage = await ensurePage();
+  } catch (error) {
+    manualChallengeMode = false;
+    console.error("Не удалось открыть страницу проверки:", error.message);
+    return false;
+  }
+  const targetUrl = challengeUrl || "https://www.clevertronic.de/";
+  try {
+    await currentPage.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 60_000 });
+  } catch (error) {
+    console.error("Не удалось загрузить страницу проверки:", error.message);
+  }
+
+  console.error("Обнаружена проверка Cloudflare. Пройди её вручную в noVNC; ожидание — до 15 минут.");
+  if (!cloudflareNoticeSent) {
+    cloudflareNoticeSent = true;
+    await sendTelegram(
+      "⚠️ <b>Нужна ручная проверка Cloudflare</b>\nПодключись к noVNC через SSH-туннель и пройди её в браузере. После этого скрапер продолжит автоматически."
+    );
+  }
+
+  const startedAt = Date.now();
+  const deadline = startedAt + 15 * 60_000;
+  let challengeSeen = false;
+  while (!stopping && Date.now() < deadline) {
+    const visible = await cloudflareChallengeVisible(currentPage).catch(() => false);
+    if (visible) {
+      challengeSeen = true;
+    } else if (challengeSeen) {
+      await delay(1200);
+      const stillVisible = await cloudflareChallengeVisible(currentPage).catch(() => false);
+      if (!stillVisible) {
+        await currentPage.goto("https://www.clevertronic.de/", {
+          waitUntil: "domcontentloaded",
+          timeout: 60_000,
+        }).catch(() => {});
+        manualChallengeMode = false;
+        cloudflareNoticeSent = false;
+        console.log("Проверка Cloudflare пройдена; повторяю проверку товаров.");
+        return true;
+      }
+    } else if (Date.now() - startedAt >= 20_000) {
+      console.error("Страница проверки не появилась в браузере; текущая проверка завершится с ошибкой.");
+      manualChallengeMode = false;
+      return false;
+    }
+    await Promise.race([delay(1000), stopped]);
+  }
+
+  manualChallengeMode = false;
+  if (challengeSeen && !stopping) console.error("Истекло время ожидания ручной проверки Cloudflare.");
+  return false;
+}
+
 async function fetchUnits(colors) {
   const currentPage = await ensurePage();
   return currentPage.evaluate(async ({ colors, conditionId, maxPages }) => {
     const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const isCloudflareChallenge = (html, response) =>
+      response?.headers.get("cf-mitigated")?.toLowerCase() === "challenge" ||
+      /cf-chl-|__cf_chl_|challenge-platform|cf-turnstile|just a moment|verify you are human|checking your browser/i.test(html || "");
     async function request(url, label) {
       let lastError;
       for (let attempt = 1; attempt <= 3; attempt++) {
@@ -340,14 +455,26 @@ async function fetchUnits(colors) {
           } finally {
             clearTimeout(timer);
           }
-          if (!response.ok) throw new Error("HTTP " + response.status);
+          if (!response.ok) {
+            const html = response.status === 403 ? await response.clone().text().catch(() => "") : "";
+            if (isCloudflareChallenge(html, response)) {
+              throw new Error("CLOUDFLARE_CHALLENGE:" + response.url);
+            }
+            const error = new Error("HTTP " + response.status);
+            error.status = response.status;
+            throw error;
+          }
           return response;
         } catch (error) {
           lastError = error;
+          if (error.status === 403 || /CLOUDFLARE_CHALLENGE/.test(error.message)) break;
           if (attempt < 3) await wait(500 * attempt);
         }
       }
-      throw new Error(label + ": " + (lastError?.message || "ошибка запроса"));
+      const forbidden = lastError?.status === 403
+        ? " (доступ запрещён; повторы в этом цикле прекращены)"
+        : "";
+      throw new Error(label + ": " + (lastError?.message || "ошибка запроса") + forbidden);
     }
 
     const results = [];
@@ -366,6 +493,9 @@ async function fetchUnits(colors) {
 
         const response = await request(endpoint.href, "Не удалось загрузить товары (" + color.color + ")");
         const body = await response.text();
+        if (isCloudflareChallenge(body, response)) {
+          throw new Error("CLOUDFLARE_CHALLENGE:" + response.url);
+        }
         let payload;
         try {
           payload = JSON.parse(body);
@@ -452,7 +582,8 @@ function listingLine(unit) {
   );
 }
 
-function listingCaption(entry, kind) {
+// includeLink=false — для сообщений с кнопкой «Открыть объявление» (ссылка уже в кнопке)
+function listingCaption(entry, kind, includeLink = true) {
   const unit = entry.unit;
   const caption = [
     kind === "new" ? "🆕 <b>Новое предложение</b>" : "📉 <b>Цена снизилась</b>",
@@ -466,8 +597,80 @@ function listingCaption(entry, kind) {
       ? "Цена: <b>" + eur(unit.price) + "</b>"
       : "Цена: <s>" + eur(entry.oldPrice) + "</s> → <b>" + eur(unit.price) + "</b>"
   );
-  caption.push('<a href="' + escapeHtml(unit.url) + '">Открыть объявление</a>');
+  if (includeLink) caption.push('<a href="' + escapeHtml(unit.url) + '">Открыть объявление</a>');
   return caption.join("\n");
+}
+
+// ---------- Telegram: одно фото или карусель ----------
+// Карусель = ОДНО сообщение с фото + кнопки ◀ n/N ▶. По нажатию бот меняет фото/подпись
+// (editMessageMedia / editMessageCaption). Альбом (sendMediaGroup) кнопок не поддерживает.
+const carousels = new Map(); // id -> { entries, kind, index, imageUrl }
+const MAX_CAROUSELS = 100; // после перезапуска бота старые карусели перестают листаться
+
+function openButton(unit) {
+  return { text: "Открыть объявление", url: unit.url };
+}
+
+function carouselKeyboard(id, index, entries) {
+  const total = entries.length;
+  return {
+    inline_keyboard: [
+      [
+        { text: "◀", callback_data: "car:" + id + ":" + ((index - 1 + total) % total) },
+        { text: index + 1 + "/" + total, callback_data: "car:" + id + ":noop" },
+        { text: "▶", callback_data: "car:" + id + ":" + ((index + 1) % total) },
+      ],
+      [openButton(entries[index].unit)],
+    ],
+  };
+}
+
+async function sendSinglePhoto(entry, kind) {
+  await telegramRequest("sendPhoto", {
+    chat_id: config.chatId,
+    photo: entry.unit.imageUrl,
+    caption: listingCaption(entry, kind, false),
+    parse_mode: "HTML",
+    reply_markup: { inline_keyboard: [[openButton(entry.unit)]] },
+  });
+}
+
+async function sendCarousel(entries, kind) {
+  const id = Math.random().toString(36).slice(2, 8);
+  await telegramRequest("sendPhoto", {
+    chat_id: config.chatId,
+    photo: entries[0].unit.imageUrl,
+    caption: listingCaption(entries[0], kind, false),
+    parse_mode: "HTML",
+    reply_markup: carouselKeyboard(id, 0, entries),
+  });
+  carousels.set(id, { entries, kind, index: 0, imageUrl: entries[0].unit.imageUrl });
+  while (carousels.size > MAX_CAROUSELS) carousels.delete(carousels.keys().next().value);
+}
+
+async function showCarouselFrame(id, carousel, chatId, messageId, index) {
+  const entry = carousel.entries[index];
+  const caption = listingCaption(entry, carousel.kind, false);
+  const replyMarkup = carouselKeyboard(id, index, carousel.entries);
+  if (entry.unit.imageUrl === carousel.imageUrl) {
+    // картинка та же (стоковое фото цвета) — меняем только подпись и кнопки
+    await telegramRequest("editMessageCaption", {
+      chat_id: chatId,
+      message_id: messageId,
+      caption,
+      parse_mode: "HTML",
+      reply_markup: replyMarkup,
+    });
+  } else {
+    await telegramRequest("editMessageMedia", {
+      chat_id: chatId,
+      message_id: messageId,
+      media: { type: "photo", media: entry.unit.imageUrl, caption, parse_mode: "HTML" },
+      reply_markup: replyMarkup,
+    });
+    carousel.imageUrl = entry.unit.imageUrl;
+  }
+  carousel.index = index;
 }
 
 async function sendListingMedia(entries, kind) {
@@ -482,36 +685,18 @@ async function sendListingMedia(entries, kind) {
     return;
   }
 
-  const withPhoto = entries.filter((entry) => entry.unit.imageUrl);
+  const withPhoto = entries.filter((entry) => entry.unit.imageUrl).slice(0, 10);
   const withoutPhoto = entries.filter((entry) => !entry.unit.imageUrl);
 
-  for (let start = 0; start < withPhoto.length; start += 10) {
-    const group = withPhoto.slice(start, start + 10);
+  if (withPhoto.length) {
     try {
-      if (group.length === 1) {
-        const entry = group[0];
-        await telegramRequest("sendPhoto", {
-          chat_id: config.chatId,
-          photo: entry.unit.imageUrl,
-          caption: listingCaption(entry, kind),
-          parse_mode: "HTML",
-        });
-      } else {
-        await telegramRequest("sendMediaGroup", {
-          chat_id: config.chatId,
-          media: group.map((entry) => ({
-            type: "photo",
-            media: entry.unit.imageUrl,
-            caption: listingCaption(entry, kind),
-            parse_mode: "HTML",
-          })),
-        });
-      }
+      if (withPhoto.length === 1) await sendSinglePhoto(withPhoto[0], kind);
+      else await sendCarousel(withPhoto, kind);
     } catch (error) {
       console.error("Telegram, отправка фото:", error.message);
       await sendTelegram(
         title + "\n\n" +
-        group.map((entry) => listingCaption(entry, kind)).join("\n\n")
+        withPhoto.map((entry) => listingCaption(entry, kind)).join("\n\n")
       );
     }
   }
@@ -523,6 +708,7 @@ async function sendListingMedia(entries, kind) {
     );
   }
 }
+
 function statusText() {
   if (!lastAt) {
     return lastError
@@ -548,7 +734,7 @@ function statusText() {
   );
 }
 
-async function runTick() {
+async function runTick({ retryAfterManualChallenge = true } = {}) {
   const startedAt = Date.now();
   try {
     if (!colors.length || successfulTicks % 20 === 0) colors = await fetchColors();
@@ -623,6 +809,13 @@ async function runTick() {
     successfulTicks++;
     return true;
   } catch (error) {
+    const challengeUrl = cloudflareChallengeUrl(error);
+    if (challengeUrl) {
+      const cleared = await waitForManualCloudflare(challengeUrl);
+      if (cleared && retryAfterManualChallenge && !stopping) {
+        return runTick({ retryAfterManualChallenge: false });
+      }
+    }
     failures++;
     lastError = error.message;
     colors = [];
@@ -670,6 +863,32 @@ async function handleBotCommand(message) {
   }
 }
 
+async function answerCallback(callbackQueryId, text) {
+  const body = text ? { callback_query_id: callbackQueryId, text } : { callback_query_id: callbackQueryId };
+  await telegramRequest("answerCallbackQuery", body).catch(() => {});
+}
+
+// нажатия ◀ ▶ в карусели
+async function handleCallback(query) {
+  const message = query.message;
+  if (!message?.chat?.id || String(message.chat.id) !== String(config.chatId)) return;
+  const [prefix, id, action] = String(query.data || "").split(":");
+  if (prefix !== "car" || !id || !action || action === "noop") return answerCallback(query.id);
+
+  const carousel = carousels.get(id);
+  const index = Number(action);
+  if (!carousel || !Number.isInteger(index) || index < 0 || index >= carousel.entries.length) {
+    return answerCallback(query.id, "Эта карусель устарела");
+  }
+  await answerCallback(query.id);
+  if (index === carousel.index) return;
+  try {
+    await showCarouselFrame(id, carousel, message.chat.id, message.message_id, index);
+  } catch (error) {
+    if (!/not modified/i.test(error.message)) console.error("Карусель:", error.message);
+  }
+}
+
 async function commandLoop() {
   let offset = null;
   while (!stopping) {
@@ -682,7 +901,8 @@ async function commandLoop() {
       const updates = await telegramRequest("getUpdates", { offset, timeout: 25 }, telegramAbort.signal);
       for (const update of updates) {
         offset = update.update_id + 1;
-        await handleBotCommand(update.message || update.edited_message);
+        if (update.callback_query) await handleCallback(update.callback_query);
+        else await handleBotCommand(update.message || update.edited_message);
       }
     } catch (error) {
       if (stopping) break;
@@ -693,6 +913,7 @@ async function commandLoop() {
 }
 
 async function cleanup() {
+  shuttingDown = true;
   if (pageWasCreated && page && !page.isClosed()) await page.close().catch(() => {});
   if (ownsContext && context) await context.close().catch(() => {});
   else if (connectedBrowser?.isConnected()) await connectedBrowser.close().catch(() => {});
@@ -706,6 +927,12 @@ if (args.chatid) {
 try {
   state = loadState();
   ({ browser: connectedBrowser, context, ownsContext } = await launchBrowser());
+  // если Chrome умер — выходим с ошибкой, Docker (restart: unless-stopped) поднимет контейнер заново
+  connectedBrowser?.on("disconnected", () => {
+    if (shuttingDown || stopping) return;
+    console.error("Chrome отключился – выхожу.");
+    process.exit(1);
+  });
   await ensurePage();
   if (config.interval === 0) {
     const succeeded = await tick();
@@ -728,10 +955,3 @@ try {
   await cleanup();
   process.exitCode = 1;
 }
-
-
-
-
-
-
-

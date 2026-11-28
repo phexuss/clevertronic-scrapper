@@ -1,0 +1,17 @@
+# зависимости
+node_modules/
+
+# секреты
+.env
+
+# локальные данные парсера
+state.json
+profile/
+dump/
+
+# Windows / редакторы
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.log
